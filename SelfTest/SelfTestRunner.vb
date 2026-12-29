@@ -47,6 +47,7 @@ Public Module SelfTestRunner
         Check("良いファイル: エラー値○", SeverityOf(good, "エラー", "エラー値") = CheckSeverity.Ok)
         Check("良いファイル: 非表示シート○", SeverityOf(good, "シート構成", "非表示シート") = CheckSeverity.Ok)
         Check("良いファイル: 作成者情報○", SeverityOf(good, "個人情報", "作成者情報") = CheckSeverity.Ok)
+        Check("良いファイル: 非表示セルの入力○", SeverityOf(good, "非表示", "非表示セルの入力") = CheckSeverity.Ok)
         Check("良いファイル: 数式1件", DetailOf(good, "数式", "数式セル").Contains("1件"))
 
         ' 悪いファイル: 各問題を検出
@@ -62,6 +63,21 @@ Public Module SelfTestRunner
         Check("悪いファイル: 印刷設定×(ページ設定なし)",
               SeverityOf(bad, "印刷設定", "印刷設定") = CheckSeverity.Ng)
         Check("悪いファイル: 非表示行・列△", SeverityOf(bad, "非表示", "非表示の行・列") = CheckSeverity.Warn)
+        Check("悪いファイル: 非表示セルの入力△", SeverityOf(bad, "非表示", "非表示セルの入力") = CheckSeverity.Warn)
+        Check("悪いファイル: 非表示行の入力を番地と内容で表示",
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("Sheet1!A2") AndAlso
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("非表示行"))
+        Check("悪いファイル: 非表示列の入力を番地で表示",
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("Sheet1!C3") AndAlso
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("非表示列"))
+        Check("悪いファイル: 非表示シートの入力を一覧化",
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("作業用!A1") AndAlso
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("作業メモ"))
+        Check("悪いファイル: 完全非表示シートの入力を一覧化",
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("秘密!A1") AndAlso
+              DetailOf(bad, "非表示", "非表示セルの入力").Contains("非公開メモ"))
+        Check("悪いファイル: 表示中のセルは非表示入力に含めない",
+              Not DetailOf(bad, "非表示", "非表示セルの入力").Contains("Sheet1!A1"))
         Check("悪いファイル: エラー値×", SeverityOf(bad, "エラー", "エラー値") = CheckSeverity.Ng)
         Check("悪いファイル: エラー値の場所表示",
               DetailOf(bad, "エラー", "エラー値").Contains("#DIV/0!"))
