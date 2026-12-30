@@ -107,8 +107,12 @@ Public Module XlsxInspector
 
         ' ---- 共有文字列(表記ゆれ・文字種チェック用) ----
         Dim allText As New StringBuilder()
+        Dim sharedStrings As New List(Of String)()
         Dim sharedDoc = LoadXml(entries, "xl/sharedStrings.xml")
         If sharedDoc IsNot Nothing Then
+            For Each si In sharedDoc.Root.Elements(NsMain + "si")
+                sharedStrings.Add(String.Concat(si.Descendants(NsMain + "t").Select(Function(t) t.Value)))
+            Next
             For Each t In sharedDoc.Descendants(NsMain + "t")
                 allText.Append(t.Value).Append(vbLf)
             Next
@@ -156,6 +160,7 @@ Public Module XlsxInspector
         Dim formulaCount As Integer = 0
         Dim mergedCount As Integer = 0
         Dim hyperlinkCount As Integer = 0
+        Dim hiddenInputCells As New List(Of String)()
 
         For i = 0 To sheets.Count - 1
             Dim sheet = sheets(i)
@@ -170,13 +175,30 @@ Public Module XlsxInspector
             ' 印刷設定
             CheckPrintSettings(report, root, sheet, printAreas.Contains(i), printTitles.Contains(i), options)
 
-            ' 非表示の行・列
+            ' 非表示の行・列(列はセル走査より前に範囲として集める)
             Dim hiddenRows = 0
+            Dim hiddenColRanges As New List(Of Tuple(Of Integer, Integer))()
+            Dim hiddenCols = 0
+            Dim colsElPre = root.Element(NsMain + "cols")
+            If colsElPre IsNot Nothing Then
+                For Each col In colsElPre.Elements(NsMain + "col")
+                    If Attr(col, "hidden") = "1" Then
+                        hiddenCols += 1
+                        Dim minCol As Integer, maxCol As Integer
+                        If Integer.TryParse(Attr(col, "min"), minCol) AndAlso
+                           Integer.TryParse(Attr(col, "max"), maxCol) Then
+                            hiddenColRanges.Add(Tuple.Create(minCol, maxCol))
+                        End If
+                    End If
+                Next
+            End If
+            Dim sheetHidden = sheet.State <> "visible"
             Dim sheetData = root.Element(NsMain + "sheetData")
             Dim cellCount = 0
             If sheetData IsNot Nothing Then
                 For Each row In sheetData.Elements(NsMain + "row")
-                    If Attr(row, "hidden") = "1" Then hiddenRows += 1
+                    Dim rowHidden = Attr(row, "hidden") = "1"
+                    If rowHidden Then hiddenRows += 1
                     For Each c In row.Elements(NsMain + "c")
                         cellCount += 1
                         Dim cellRef = sheet.Name & "!" & Attr(c, "r")
@@ -197,14 +219,20 @@ Public Module XlsxInspector
                                 allText.Append(t.Value).Append(vbLf)
                             Next
                         End If
+                        ' 非表示の場所に残った入力の検出(読み取り専用)
+                        Dim displayValue = GetCellDisplayValue(c, cellType, vEl, fEl, sharedStrings)
+                        If displayValue.Trim() <> "" Then
+                            Dim colHidden = IsHiddenColumn(Attr(c, "r"), hiddenColRanges)
+                            If sheetHidden OrElse rowHidden OrElse colHidden Then
+                                Dim reasons As New List(Of String)()
+                                If sheetHidden Then reasons.Add(If(sheet.State = "veryHidden", "完全非表示シート", "非表示シート"))
+                                If rowHidden Then reasons.Add("非表示行")
+                                If colHidden Then reasons.Add("非表示列")
+                                hiddenInputCells.Add(cellRef & ": " & SummarizeValue(displayValue) &
+                                                     " (" & String.Join("・", reasons) & ")")
+                            End If
+                        End If
                     Next
-                Next
-            End If
-            Dim hiddenCols = 0
-            Dim colsEl = root.Element(NsMain + "cols")
-            If colsEl IsNot Nothing Then
-                For Each col In colsEl.Elements(NsMain + "col")
-                    If Attr(col, "hidden") = "1" Then hiddenCols += 1
                 Next
             End If
             If hiddenRows > 0 OrElse hiddenCols > 0 Then
@@ -241,6 +269,19 @@ Public Module XlsxInspector
                     "絞り込みで一部の行が隠れたままになっていないか確認してください")
             End If
         Next
+
+        ' ---- 非表示の場所に残った入力の一覧 ----
+        If hiddenInputCells.Count > 0 Then
+            Dim detail = "非表示の場所に値のあるセルが " & hiddenInputCells.Count & "件あります: " &
+                         String.Join("、", hiddenInputCells.Take(20))
+            If hiddenInputCells.Count > 20 Then detail &= " ほか" & (hiddenInputCells.Count - 20) & "件"
+            Add(report, "非表示", "ブック全体", "非表示セルの入力", options.HiddenSheetSeverity,
+                detail,
+                "シート・行・列を表示して内容を確認し、提出先に見せたくない入力があれば削除してください")
+        Else
+            Add(report, "非表示", "ブック全体", "非表示セルの入力", CheckSeverity.Ok,
+                "非表示シート・非表示の行・列に値のあるセルはありません", "")
+        End If
 
         ' ---- 外部リンク ----
         Dim externalLinkParts = entries.Keys.Where(
@@ -427,6 +468,50 @@ Public Module XlsxInspector
                 "全角カタカナに統一してください")
         End If
     End Sub
+
+    ' セルの表示値(共有文字列・inlineStr・数式の計算済み値・数式そのものの順で解決する)。
+    Private Function GetCellDisplayValue(c As XElement, cellType As String, vEl As XElement,
+                                         fEl As XElement, sharedStrings As List(Of String)) As String
+        If cellType = "inlineStr" Then
+            Return String.Concat(c.Descendants(NsMain + "t").Select(Function(t) t.Value))
+        End If
+        If cellType = "s" AndAlso vEl IsNot Nothing Then
+            Dim idx As Integer
+            If Integer.TryParse(vEl.Value, idx) AndAlso idx >= 0 AndAlso idx < sharedStrings.Count Then
+                Return sharedStrings(idx)
+            End If
+            Return ""
+        End If
+        If vEl IsNot Nothing AndAlso vEl.Value <> "" Then Return vEl.Value
+        If fEl IsNot Nothing AndAlso fEl.Value <> "" Then Return "=" & fEl.Value
+        Return ""
+    End Function
+
+    ' レポート用に内容を短く要約する(改行は空白にし、30文字で切る)。
+    Private Function SummarizeValue(value As String) As String
+        Dim s = value.Replace(vbCr, " ").Replace(vbLf, " ").Trim()
+        If s.Length > 30 Then Return s.Substring(0, 30) & "…"
+        Return s
+    End Function
+
+    Private Function IsHiddenColumn(cellRef As String, ranges As List(Of Tuple(Of Integer, Integer))) As Boolean
+        If ranges.Count = 0 OrElse cellRef = "" Then Return False
+        Dim colNum = 0
+        For Each ch In cellRef
+            If ch >= "A"c AndAlso ch <= "Z"c Then
+                colNum = colNum * 26 + (AscW(ch) - AscW("A"c) + 1)
+            ElseIf ch >= "a"c AndAlso ch <= "z"c Then
+                colNum = colNum * 26 + (AscW(ch) - AscW("a"c) + 1)
+            Else
+                Exit For
+            End If
+        Next
+        If colNum = 0 Then Return False
+        For Each range In ranges
+            If colNum >= range.Item1 AndAlso colNum <= range.Item2 Then Return True
+        Next
+        Return False
+    End Function
 
     Private Function IsDefaultSheetName(name As String) As Boolean
         If Not name.StartsWith("Sheet", StringComparison.OrdinalIgnoreCase) Then Return False
