@@ -55,6 +55,7 @@ Public Module SelfTestRunner
         Check("悪いファイル: 外部リンク×", SeverityOf(bad, "外部リンク", "外部リンク") = CheckSeverity.Ng)
         Check("悪いファイル: 外部リンク先はファイル名のみ表示",
               DetailOf(bad, "外部リンク", "外部リンク").Contains("集計用ブック.xlsx"))
+        Check("外部参照の定義名を表示", DetailOf(bad, "外部リンク", "外部リンク").Contains("外部金額"))
         Check("悪いファイル: 完全非表示シート×",
               SeverityOf(bad, "シート構成", "完全非表示シート") = CheckSeverity.Ng)
         Check("悪いファイル: 非表示シート△",
@@ -81,6 +82,17 @@ Public Module SelfTestRunner
         Check("悪いファイル: エラー値×", SeverityOf(bad, "エラー", "エラー値") = CheckSeverity.Ng)
         Check("悪いファイル: エラー値の場所表示",
               DetailOf(bad, "エラー", "エラー値").Contains("#DIV/0!"))
+        Dim sheetErrors = bad.Items.Find(Function(item) item.Category = "エラー" AndAlso item.Target = "Sheet1" AndAlso item.Title = "エラー値のセル")
+        Dim sheetLinks = bad.Items.Find(Function(item) item.Category = "外部リンク" AndAlso item.Target = "Sheet1" AndAlso item.Title = "外部参照の数式")
+        Check("シート別エラー値: 番地と複数のエラー値", sheetErrors IsNot Nothing AndAlso
+              sheetErrors.Detail.Contains("A3 (#DIV/0!)") AndAlso sheetErrors.Detail.Contains("D3 (#VALUE!)"))
+        Check("シート別外部参照: インデックスとリンク先", sheetLinks IsNot Nothing AndAlso
+              sheetLinks.Detail.Contains("C3: =[1]集計!A1") AndAlso sheetLinks.Detail.Contains("集計用ブック.xlsx"))
+        Check("シート別外部参照: 定義名とファイル名の直接参照", sheetLinks IsNot Nothing AndAlso
+              sheetLinks.Detail.Contains("E3: =外部金額*2") AndAlso sheetLinks.Detail.Contains("G3:") AndAlso
+              sheetLinks.Detail.Contains("別ブック.xlsx"))
+        Check("シート別外部参照: テーブルの構造化参照は除外", sheetLinks IsNot Nothing AndAlso
+              Not sheetLinks.Detail.Contains("F3:"))
         Check("悪いファイル: 壊れた参照×", SeverityOf(bad, "エラー", "壊れた参照") = CheckSeverity.Ng)
         Check("悪いファイル: 未計算の数式△", SeverityOf(bad, "エラー", "未計算の数式") = CheckSeverity.Warn)
         Check("悪いファイル: 表記ゆれ△(サーバー/サーバ)",

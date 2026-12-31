@@ -50,7 +50,7 @@ Public Module TestDataFactory
             "<sheet name=""作業用"" sheetId=""2"" state=""hidden"" r:id=""rId2""/>" &
             "<sheet name=""秘密"" sheetId=""3"" state=""veryHidden"" r:id=""rId3""/>" &
             "</sheets>" &
-            "<definedNames><definedName name=""壊れた名前"">#REF!</definedName></definedNames>" &
+            "<definedNames><definedName name=""壊れた名前"">#REF!</definedName><definedName name=""外部金額"">[1]集計!$A$1</definedName></definedNames>" &
             "<externalReferences><externalReference r:id=""rId4""/></externalReferences>" &
             "</workbook>"
         parts("xl/_rels/workbook.xml.rels") = WorkbookRels(True)
@@ -63,7 +63,9 @@ Public Module TestDataFactory
             "<row r=""2"" hidden=""1""><c r=""A2"" t=""s""><v>2</v></c></row>" &
             "<row r=""3""><c r=""A3"" t=""e""><v>#DIV/0!</v></c>" &
             "<c r=""B3""><f>#REF!+1</f><v>0</v></c>" &
-            "<c r=""C3""><f>[1]集計!A1</f></c></row>" &
+            "<c r=""C3""><f>[1]集計!A1</f></c><c r=""D3"" t=""e""><f>1/0</f><v>#VALUE!</v></c>" &
+            "<c r=""E3""><f>外部金額*2</f><v>1</v></c><c r=""F3""><f>SUM(Table1[金額])</f><v>1</v></c>" &
+            "<c r=""G3""><f>' [別ブック.xlsx]集計'!A1</f><v>1</v></c></row>" &
             "</sheetData>" &
             "<autoFilter ref=""A1:B3""/>" &
             "</worksheet>"

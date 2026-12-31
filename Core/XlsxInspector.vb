@@ -2,6 +2,7 @@ Imports System.Collections.Generic
 Imports System.IO
 Imports System.IO.Compression
 Imports System.Text
+Imports System.Text.RegularExpressions
 Imports System.Xml.Linq
 
 ' xlsx(xlsm含む)を読み取り専用で開き、Open XML(ZIP+XML)を自前解析して点検する。
@@ -92,6 +93,7 @@ Public Module XlsxInspector
         Dim printAreas As New HashSet(Of Integer)()
         Dim printTitles As New HashSet(Of Integer)()
         Dim brokenNames As New List(Of String)()
+        Dim externalNames As New List(Of XElement)()
         Dim definedEl = workbook.Root.Element(NsMain + "definedNames")
         If definedEl IsNot Nothing Then
             For Each dn In definedEl.Elements(NsMain + "definedName")
@@ -102,6 +104,7 @@ Public Module XlsxInspector
                 If dnName = "_xlnm.Print_Area" AndAlso hasLocal Then printAreas.Add(localId)
                 If dnName = "_xlnm.Print_Titles" AndAlso hasLocal Then printTitles.Add(localId)
                 If dn.Value.Contains("#REF!") Then brokenNames.Add(dnName)
+                externalNames.Add(dn)
             Next
         End If
 
@@ -162,6 +165,39 @@ Public Module XlsxInspector
         Dim hyperlinkCount As Integer = 0
         Dim hiddenInputCells As New List(Of String)()
 
+        Dim sheetFindings As New List(Of CheckItem)()
+        Dim externalTargets As New List(Of String)()
+        Dim externalRefs = workbook.Root.Element(NsMain + "externalReferences")
+        If externalRefs IsNot Nothing Then
+            For Each externalRef In externalRefs.Elements(NsMain + "externalReference")
+                Dim target = ""
+                Dim rid = Attr(externalRef, NsR + "id")
+                If rels.ContainsKey(rid) Then
+                    Dim part = NormalizePart("xl", rels(rid))
+                    Dim partDoc = LoadXml(entries, part)
+                    Dim book = If(partDoc Is Nothing, Nothing, partDoc.Root.Element(NsMain + "externalBook"))
+                    If book IsNot Nothing Then
+                        Dim partDir = part.Substring(0, part.LastIndexOf("/"c))
+                        Dim partRels = LoadRels(entries, partDir & "/_rels/" & IO.Path.GetFileName(part) & ".rels")
+                        Dim bookRid = Attr(book, NsR + "id")
+                        If partRels.ContainsKey(bookRid) Then target = ExternalFileName(partRels(bookRid))
+                    End If
+                End If
+                externalTargets.Add(target)
+            Next
+        End If
+
+        Dim externalDefinedNames As New List(Of String)()
+        For Each dn In externalNames
+            Dim localId As Integer = -1
+            Integer.TryParse(Attr(dn, "localSheetId"), localId)
+            Dim nameTargets As New List(Of String)()
+            If HasExternalReference(dn.Value, localId, externalNames, externalTargets,
+                                    New HashSet(Of String)(StringComparer.OrdinalIgnoreCase), nameTargets) Then
+                externalDefinedNames.Add(Attr(dn, "name"))
+            End If
+        Next
+
         For i = 0 To sheets.Count - 1
             Dim sheet = sheets(i)
             Dim doc = If(sheet.Path = "", Nothing, LoadXml(entries, sheet.Path))
@@ -195,6 +231,16 @@ Public Module XlsxInspector
             Dim sheetHidden = sheet.State <> "visible"
             Dim sheetData = root.Element(NsMain + "sheetData")
             Dim cellCount = 0
+            Dim sheetErrors As New List(Of String)()
+            Dim sheetExternal As New List(Of String)()
+            Dim sharedFormulas As New Dictionary(Of String, String)()
+            If sheetData IsNot Nothing Then
+                For Each formula In sheetData.Descendants(NsMain + "f")
+                    If Attr(formula, "t") = "shared" AndAlso formula.Value <> "" Then
+                        sharedFormulas(Attr(formula, "si")) = formula.Value
+                    End If
+                Next
+            End If
             If sheetData IsNot Nothing Then
                 For Each row In sheetData.Elements(NsMain + "row")
                     Dim rowHidden = Attr(row, "hidden") = "1"
@@ -207,11 +253,25 @@ Public Module XlsxInspector
                         Dim fEl = c.Element(NsMain + "f")
                         If cellType = "e" AndAlso vEl IsNot Nothing Then
                             errorCells.Add(cellRef & " (" & vEl.Value & ")")
+                            sheetErrors.Add(Attr(c, "r") & " (" & vEl.Value & ")")
                         End If
                         If fEl IsNot Nothing Then
                             formulaCount += 1
                             If fEl.Value.Contains("#REF!") Then refFormulas.Add(cellRef)
                             If fEl.Value.Contains("[") Then externalFormulas.Add(cellRef)
+                            Dim formula = fEl.Value
+                            If formula = "" AndAlso Attr(fEl, "t") = "shared" AndAlso
+                               sharedFormulas.ContainsKey(Attr(fEl, "si")) Then
+                                formula = sharedFormulas(Attr(fEl, "si"))
+                            End If
+                            Dim targets As New List(Of String)()
+                            If HasExternalReference(formula, i, externalNames, externalTargets,
+                                                    New HashSet(Of String)(StringComparer.OrdinalIgnoreCase), targets) Then
+                                Dim detail = Attr(c, "r") & ": =" & formula
+                                If targets.Count > 0 Then detail &= " (リンク先: " & String.Join("、", targets.Distinct()) & ")"
+                                If fEl.Value = "" Then detail &= " (共有数式の元)"
+                                sheetExternal.Add(detail)
+                            End If
                             If vEl Is Nothing Then uncalculated += 1
                         End If
                         If cellType = "inlineStr" Then
@@ -234,6 +294,18 @@ Public Module XlsxInspector
                         End If
                     Next
                 Next
+            End If
+            If sheetErrors.Count > 0 Then
+                sheetFindings.Add(New CheckItem() With {.Category = "エラー", .Target = sheet.Name,
+                    .Title = "エラー値のセル", .Severity = CheckSeverity.Ng,
+                    .Detail = "計算結果がエラーのセル: " & String.Join("、", sheetErrors),
+                    .Fix = "数式と参照先を見直してエラーを解消してください"})
+            End If
+            If sheetExternal.Count > 0 Then
+                sheetFindings.Add(New CheckItem() With {.Category = "外部リンク", .Target = sheet.Name,
+                    .Title = "外部参照の数式", .Severity = options.ExternalLinkSeverity,
+                    .Detail = "外部ファイルを参照する数式: " & String.Join("、", sheetExternal),
+                    .Fix = "提出先でリンク先を開けない場合があるため、参照を確認してください"})
             End If
             If hiddenRows > 0 OrElse hiddenCols > 0 Then
                 Add(report, "非表示", sheet.Name, "非表示の行・列", CheckSeverity.Warn,
@@ -287,7 +359,8 @@ Public Module XlsxInspector
         Dim externalLinkParts = entries.Keys.Where(
             Function(k) k.StartsWith("xl/externalLinks/", StringComparison.OrdinalIgnoreCase) AndAlso
                         k.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)).ToList()
-        If externalLinkParts.Count > 0 OrElse externalFormulas.Count > 0 Then
+        If externalLinkParts.Count > 0 OrElse externalFormulas.Count > 0 OrElse externalDefinedNames.Count > 0 OrElse
+           sheetFindings.Any(Function(item) item.Category = "外部リンク") Then
             Dim targets As New List(Of String)()
             For Each part In externalLinkParts
                 Dim relPath = "xl/externalLinks/_rels/" & IO.Path.GetFileName(part) & ".rels"
@@ -298,6 +371,7 @@ Public Module XlsxInspector
             Next
             Dim detail = "他のブックへの外部リンクがあります"
             If targets.Count > 0 Then detail &= ": " & String.Join("、", targets.Distinct())
+            If externalDefinedNames.Count > 0 Then detail &= " / 外部参照の定義名: " & String.Join("、", externalDefinedNames)
             If externalFormulas.Count > 0 Then
                 detail &= " / 外部参照の数式 " & externalFormulas.Count & "件(" &
                           String.Join("、", externalFormulas.Take(5)) & ")"
@@ -320,6 +394,7 @@ Public Module XlsxInspector
             Add(report, "エラー", "ブック全体", "エラー値", CheckSeverity.Ok,
                 "エラー値(#DIV/0!等)のセルはありません", "")
         End If
+        report.Items.AddRange(sheetFindings)
         If refFormulas.Count > 0 OrElse brokenNames.Count > 0 Then
             Dim detailParts As New List(Of String)()
             If refFormulas.Count > 0 Then detailParts.Add("#REF!を含む数式 " & refFormulas.Count & "件(" &
@@ -394,6 +469,44 @@ Public Module XlsxInspector
                 "結合セルは " & mergedCount & "件です(並べ替え・集計で崩れる場合があります)", "")
         End If
     End Sub
+
+    Private Function ExternalFileName(target As String) As String
+        Dim value = target.Replace("\"c, "/"c)
+        Dim slash = value.LastIndexOf("/"c)
+        If slash >= 0 Then value = value.Substring(slash + 1)
+        Return Uri.UnescapeDataString(value)
+    End Function
+
+    Private Function HasExternalReference(formula As String, sheetIndex As Integer, names As List(Of XElement),
+                                          targets As List(Of String), visited As HashSet(Of String),
+                                          foundTargets As List(Of String)) As Boolean
+        ' 文字列リテラル中の角括弧は参照ではない。
+        Dim expression = Regex.Replace(formula, """(?:""""|[^""])*""", " ")
+        Dim found = False
+        For Each match As Match In Regex.Matches(expression, "\[([^\[\]]+)\](?=[^!+*/^&=(),]*!)|\[(\d+)\](?=[^\W\d])")
+            found = True
+            Dim book = If(match.Groups(1).Success, match.Groups(1).Value, match.Groups(2).Value)
+            Dim index As Integer
+            If Integer.TryParse(book, index) Then
+                If index > 0 AndAlso index <= targets.Count AndAlso targets(index - 1) <> "" Then
+                    foundTargets.Add(targets(index - 1))
+                End If
+            Else
+                foundTargets.Add(ExternalFileName(book))
+            End If
+        Next
+        For Each dn In names
+            Dim name = Attr(dn, "name")
+            Dim localId As Integer
+            Dim localText = Attr(dn, "localSheetId")
+            If localText <> "" AndAlso (Not Integer.TryParse(localText, localId) OrElse localId <> sheetIndex) Then Continue For
+            If name = "" OrElse visited.Contains(name) Then Continue For
+            If Not Regex.IsMatch(expression, "(?<![A-Za-z0-9_.])" & Regex.Escape(name) & "(?![A-Za-z0-9_.])", RegexOptions.IgnoreCase) Then Continue For
+            visited.Add(name)
+            If HasExternalReference(dn.Value, sheetIndex, names, targets, visited, foundTargets) Then found = True
+        Next
+        Return found
+    End Function
 
     Private Sub CheckPrintSettings(report As InspectionReport, root As XElement, sheet As SheetInfo,
                                    hasPrintArea As Boolean, hasPrintTitles As Boolean,
